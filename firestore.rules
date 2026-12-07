@@ -1,0 +1,382 @@
+
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- AUTHENTICATION ----------
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function userExists() {
+      return signedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userData() {
+      return get(
+        /databases/$(database)/documents/users/$(request.auth.uid)
+      ).data;
+    }
+
+    function isAdmin() {
+      return signedIn() &&
+        (
+          request.auth.uid == 'KO04Vsvq12X0NqwLcoVyt81a0Ay2' ||
+          request.auth.token.email == 'dayush898@gmail.com' ||
+          (
+            userExists() &&
+            userData().role in ['ADMIN', 'admin', 'Admin']
+          )
+        );
+    }
+
+    function isTeacher() {
+      return signedIn() &&
+        (
+          isAdmin() ||
+          request.auth.token.email.matches('.*@delhiconvent.edu') ||
+          (
+            userExists() &&
+            userData().role in ['TEACHER', 'teacher', 'Teacher', 'ADMIN', 'admin']
+          )
+        );
+    }
+
+    function isStudent() {
+      return userExists() &&
+        userData().role in ['STUDENT', 'student'];
+    }
+
+    // ---------- TEACHER ASSIGNMENTS ----------
+
+    function teacherAssignedToClass(className) {
+      return isTeacher() &&
+        'assignedClass' in userData() &&
+        (
+          userData().assignedClass == className ||
+          userData().assignedClass == 'ALL'
+        );
+    }
+
+    function teacherAssignedTo(className, subject) {
+      return teacherAssignedToClass(className) &&
+        (
+          (
+            'assignedSubject' in userData() &&
+            userData().assignedSubject == subject
+          ) ||
+          (
+            'assignedSubjects' in userData() &&
+            userData().assignedSubjects is list &&
+            subject in userData().assignedSubjects
+          )
+        );
+    }
+
+    // ---------- STUDENT OWNERSHIP ----------
+
+    function studentDocumentExists(studentId) {
+      return exists(
+        /databases/$(database)/documents/students/$(string(studentId))
+      );
+    }
+
+    function isOwnStudent(studentId) {
+      return isStudent() &&
+        studentDocumentExists(studentId) &&
+        get(
+          /databases/$(database)/documents/students/$(string(studentId))
+        ).data.firebaseUid == request.auth.uid;
+    }
+
+    function validStudentForClass(studentId, className) {
+      return studentDocumentExists(studentId) &&
+        get(
+          /databases/$(database)/documents/students/$(string(studentId))
+        ).data.className == className;
+    }
+
+    // ---------- COMMUNICATION HELPER ----------
+
+    function recipientIsAllowedForStudent(recipientUid) {
+      return exists(
+        /databases/$(database)/documents/users/$(recipientUid)
+      ) &&
+      get(
+        /databases/$(database)/documents/users/$(recipientUid)
+      ).data.role in ['TEACHER', 'ADMIN', 'teacher', 'admin'];
+    }
+
+    // ---------- USERS ----------
+
+    match /users/{uid} {
+
+      allow read: if signedIn() &&
+        (request.auth.uid == uid || isAdmin());
+
+      // Only Admin creates teacher/student profiles.
+      // Admin's own existing profile is not affected.
+      allow create: if isAdmin() &&
+        request.resource.data.role in ['TEACHER', 'STUDENT'];
+
+      allow update: if isAdmin() ||
+        (
+          signedIn() &&
+          request.auth.uid == uid &&
+          request.resource.data.role == resource.data.role &&
+          request.resource.data.diff(resource.data)
+            .affectedKeys()
+            .hasOnly([
+              'name',
+              'phone',
+              'photoUrl',
+              'fullName'
+            ])
+        );
+
+      allow delete: if isAdmin();
+    }
+
+    // ---------- STUDENTS ----------
+
+    match /students/{studentId} {
+
+      allow read: if isAdmin() ||
+        (
+          isStudent() &&
+          resource.data.firebaseUid == request.auth.uid
+        ) ||
+        (
+          isTeacher() &&
+          userData().assignedClass == resource.data.className
+        );
+
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ---------- TEACHERS ----------
+
+    match /teachers/{teacherId} {
+
+      allow read: if isAdmin() ||
+        (
+          signedIn() &&
+          resource.data.firebaseUid == request.auth.uid
+        );
+
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ---------- CLASSES ----------
+
+    match /classes/{classId} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    // ---------- SUBJECTS ----------
+
+    match /subjects/{subjectId} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    // ---------- ATTENDANCE ----------
+
+    match /attendance/{attendanceId} {
+
+      allow read: if signedIn();
+
+      allow create: if isAdmin() ||
+        (
+          isTeacher() &&
+          request.resource.data.studentId is number &&
+          request.resource.data.date is string &&
+          request.resource.data.status in ['PRESENT', 'ABSENT', 'Present', 'Absent']
+        );
+
+      allow update: if isAdmin() ||
+        (
+          isTeacher() &&
+          request.resource.data.status in ['PRESENT', 'ABSENT', 'Present', 'Absent']
+        );
+
+      allow delete: if isAdmin();
+    }
+
+    // ---------- ASSIGNMENTS ----------
+
+    match /assignments/{assignmentId} {
+
+      allow read: if signedIn();
+
+      allow create: if isAdmin() || isTeacher();
+
+      allow update: if isAdmin() || isTeacher();
+
+      allow delete: if isAdmin() || isTeacher();
+    }
+
+    // ---------- STUDY MATERIALS ----------
+
+    match /study_materials/{materialId} {
+
+      allow read: if signedIn();
+
+      allow create: if isAdmin() ||
+        teacherAssignedToClass(request.resource.data.className);
+
+      allow update: if isAdmin() ||
+        (
+          teacherAssignedToClass(resource.data.className) &&
+          request.resource.data.className == resource.data.className
+        );
+
+      allow delete: if isAdmin() ||
+        teacherAssignedToClass(resource.data.className);
+    }
+
+    // ---------- ANNOUNCEMENTS ----------
+
+    match /announcements/{announcementId} {
+
+      allow read: if signedIn();
+
+      allow create: if isAdmin() ||
+        (
+          isTeacher() &&
+          request.resource.data.creatorUid == request.auth.uid
+        );
+
+      allow update: if isAdmin() ||
+        (
+          isTeacher() &&
+          resource.data.creatorUid == request.auth.uid &&
+          request.resource.data.creatorUid == resource.data.creatorUid
+        );
+
+      allow delete: if isAdmin() ||
+        (
+          isTeacher() &&
+          resource.data.creatorUid == request.auth.uid
+        );
+    }
+
+    // ---------- FEES ----------
+
+    match /fees/{feeId} {
+
+      allow read: if isAdmin() ||
+        isOwnStudent(resource.data.studentId);
+
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ---------- TIMETABLE ----------
+
+    match /timetable/{timetableId} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    // ---------- EXAM SCHEDULES ----------
+
+    match /exam_schedules/{examId} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    // ---------- GRADES ----------
+
+    match /grades/{gradeId} {
+
+      allow read: if isAdmin() ||
+        isOwnStudent(resource.data.studentId) ||
+        teacherAssignedTo(
+          resource.data.className,
+          resource.data.subject
+        );
+
+      allow create: if isAdmin() ||
+        (
+          teacherAssignedTo(
+            request.resource.data.className,
+            request.resource.data.subject
+          ) &&
+          validStudentForClass(
+            request.resource.data.studentId,
+            request.resource.data.className
+          )
+        );
+
+      allow update: if isAdmin() ||
+        (
+          teacherAssignedTo(
+            resource.data.className,
+            resource.data.subject
+          ) &&
+          teacherAssignedTo(
+            request.resource.data.className,
+            request.resource.data.subject
+          ) &&
+          request.resource.data.studentId == resource.data.studentId &&
+          request.resource.data.className == resource.data.className &&
+          request.resource.data.subject == resource.data.subject &&
+          validStudentForClass(
+            resource.data.studentId,
+            resource.data.className
+          )
+        );
+
+      allow delete: if isAdmin();
+    }
+
+    // ---------- COMMUNICATION ----------
+
+    match /communication/{messageId} {
+
+      allow read: if signedIn() &&
+        (
+          resource.data.senderUid == request.auth.uid ||
+          resource.data.recipientUid == request.auth.uid ||
+          isAdmin()
+        );
+
+      allow create: if signedIn() &&
+        request.resource.data.senderUid == request.auth.uid &&
+        request.resource.data.recipientUid is string &&
+        request.resource.data.recipientUid != request.auth.uid &&
+        exists(
+          /databases/$(database)/documents/users/$(request.resource.data.recipientUid)
+        ) &&
+        (
+          !isStudent() ||
+          recipientIsAllowedForStudent(
+            request.resource.data.recipientUid
+          )
+        );
+
+      allow update: if signedIn() &&
+        (
+          isAdmin() ||
+          resource.data.senderUid == request.auth.uid ||
+          resource.data.recipientUid == request.auth.uid
+        ) &&
+        request.resource.data.diff(resource.data)
+          .affectedKeys()
+          .hasOnly(['userStatus', 'status']) &&
+        request.resource.data.status in ['READ', 'UNREAD'];
+
+      allow delete: if isAdmin();
+    }
+
+    // ---------- DEFAULT DENY ----------
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
